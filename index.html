@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f1f5f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)">
+<title>Ripassi</title>
+<link rel="apple-touch-icon" href="data:image/svg+xml,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title">
+      <h1>📚 Ripassi</h1>
+      <div class="title-right">
+        <span class="overall" id="headCount"></span>
+        <button class="sync" id="syncPill" type="button"><span class="dot off" id="syncDot"></span><span id="syncLabel">sync</span></button>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-view="oggi" type="button">Oggi <span class="badge hidden" id="tabBadge"></span></button>
+      <button class="tab" data-view="tutti" type="button">Tutti</button>
+      <button class="tab" data-view="archivio" type="button">Archivio</button>
+      <button class="tab icon" data-view="opzioni" type="button">⚙️</button>
+    </div>
+  </header>
+
+  <main id="main"></main>
+</div>
+
+<button class="fab" id="fabAdd" type="button" aria-label="Aggiungi item">+</button>
+
+<div class="overlay hidden" id="modalOverlay">
+  <div class="modal">
+    <h2 id="modalTitle">Nuovo item studiato</h2>
+    <div class="field">
+      <label for="fTitolo">Cosa hai studiato?</label>
+      <input type="text" id="fTitolo" placeholder="es. Anatomia della spalla" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="fTag">Materia / tag (opzionale)</label>
+      <input type="text" id="fTag" placeholder="es. anatomia" autocomplete="off" list="tagList">
+      <datalist id="tagList"></datalist>
+    </div>
+    <div class="field">
+      <label for="fData">Data di studio</label>
+      <input type="date" id="fData">
+    </div>
+    <div class="preview-dates" id="datePreview"></div>
+    <div class="modal-btns">
+      <button class="btn ghost" id="btnCancel" type="button">Annulla</button>
+      <button class="btn" id="btnSave" type="button">Aggiungi</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

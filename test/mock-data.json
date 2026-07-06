@@ -1,0 +1,57 @@
+{
+  "updatedAt": "2026-07-06T08:00:00.000Z",
+  "items": [
+    {
+      "id": "aaa11",
+      "titolo": "Anatomia della spalla",
+      "tag": "anatomia",
+      "dataStudio": "2026-07-05",
+      "stato": "attivo",
+      "scadenze": [
+        { "n": 1, "data": "2026-07-06", "fatto": false, "dataFatto": null },
+        { "n": 2, "data": "2026-07-12", "fatto": false, "dataFatto": null },
+        { "n": 3, "data": "2026-08-05", "fatto": false, "dataFatto": null },
+        { "n": 4, "data": "2027-01-05", "fatto": false, "dataFatto": null }
+      ]
+    },
+    {
+      "id": "bbb22",
+      "titolo": "Verbi irregolari francese",
+      "tag": "francese",
+      "dataStudio": "2026-06-28",
+      "stato": "attivo",
+      "scadenze": [
+        { "n": 1, "data": "2026-06-29", "fatto": true, "dataFatto": "2026-06-29" },
+        { "n": 2, "data": "2026-07-05", "fatto": false, "dataFatto": null },
+        { "n": 3, "data": "2026-07-28", "fatto": false, "dataFatto": null },
+        { "n": 4, "data": "2026-12-28", "fatto": false, "dataFatto": null }
+      ]
+    },
+    {
+      "id": "ccc33",
+      "titolo": "Item consolidato",
+      "tag": "",
+      "dataStudio": "2025-12-01",
+      "stato": "consolidato",
+      "scadenze": [
+        { "n": 1, "data": "2025-12-02", "fatto": true, "dataFatto": "2025-12-02" },
+        { "n": 2, "data": "2025-12-08", "fatto": true, "dataFatto": "2025-12-08" },
+        { "n": 3, "data": "2026-01-01", "fatto": true, "dataFatto": "2026-01-01" },
+        { "n": 4, "data": "2026-06-01", "fatto": true, "dataFatto": "2026-06-01" }
+      ]
+    },
+    {
+      "id": "ddd44",
+      "titolo": "Item futuro",
+      "tag": "test",
+      "dataStudio": "2026-07-06",
+      "stato": "attivo",
+      "scadenze": [
+        { "n": 1, "data": "2026-07-07", "fatto": false, "dataFatto": null },
+        { "n": 2, "data": "2026-07-13", "fatto": false, "dataFatto": null },
+        { "n": 3, "data": "2026-08-06", "fatto": false, "dataFatto": null },
+        { "n": 4, "data": "2027-01-06", "fatto": false, "dataFatto": null }
+      ]
+    }
+  ]
+}

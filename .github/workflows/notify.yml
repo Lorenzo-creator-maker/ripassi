@@ -3,7 +3,9 @@ name: Notifiche ripassi
 on:
   schedule:
     # 5/6 UTC coprono le 7:00 a Roma (estate/inverno), 18/19 UTC le 20:00.
-    # Lo script controlla l'ora effettiva a Roma e nelle altre due finestre esce senza inviare.
+    # Lo script accetta le finestre 7-9 e 20-22 ora di Roma (i cron di Actions
+    # partono spesso in ritardo) e deduplica con il campo `notified` su Pantry:
+    # anche un run in ritardo invia, ma mai due volte nella stessa finestra.
     - cron: "0 5,6,18,19 * * *"
   workflow_dispatch:
     inputs:

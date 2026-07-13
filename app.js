@@ -1,7 +1,9 @@
 /* =====================================================================
    RIPASSI — spaced repetition personale
-   Intervalli fissi: +1 giorno, +1 settimana, +1 mese, +6 mesi.
-   Persistenza: localStorage + sync opzionale su Pantry (stesso pattern CDF).
+   Intervalli: +1 giorno, +1 settimana, +1 mese, +6 mesi (vedi core.js);
+   se ripassi in ritardo le scadenze successive slittano di conseguenza.
+   Persistenza: localStorage + sync opzionale su Pantry (stesso pattern CDF),
+   con merge per item e cestino per non far risorgere gli item eliminati.
    ===================================================================== */
 
 /* ===================== Costanti ===================== */
@@ -9,43 +11,16 @@ const PANTRY_KEY = "ripassiPantryId";
 const DATA_KEY   = "ripassiData";
 const BASKET     = "ripassi";
 const HORIZON_GIORNI = 7; // "prossimi giorni" nella vista Oggi
-
-const INTERVALLI = [
-  { n: 1, label: "+1 giorno",     calc: d => addDays(d, 1)   },
-  { n: 2, label: "+1 settimana",  calc: d => addDays(d, 7)   },
-  { n: 3, label: "+1 mese",       calc: d => addMonths(d, 1) },
-  { n: 4, label: "+6 mesi",       calc: d => addMonths(d, 6) },
-];
-
-/* ===================== Date utils (stringhe YYYY-MM-DD, fuso locale) ===================== */
-function pad2(n){ return String(n).padStart(2, "0"); }
-function fmtYMD(dt){ return dt.getFullYear() + "-" + pad2(dt.getMonth()+1) + "-" + pad2(dt.getDate()); }
-function parseYMD(s){ const [y,m,d] = s.split("-").map(Number); return new Date(y, m-1, d); }
-function todayYMD(){ return fmtYMD(new Date()); }
-function addDays(s, n){ const d = parseYMD(s); d.setDate(d.getDate() + n); return fmtYMD(d); }
-function addMonths(s, n){
-  const d = parseYMD(s); const day = d.getDate();
-  d.setDate(1); d.setMonth(d.getMonth() + n);
-  const ultimo = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
-  d.setDate(Math.min(day, ultimo));
-  return fmtYMD(d);
-}
-function diffDays(a, b){ return Math.round((parseYMD(a) - parseYMD(b)) / 86400000); }
-function fmtHuman(s){
-  const d = parseYMD(s);
-  return d.toLocaleDateString("it-IT", { weekday: "short", day: "numeric", month: "short" });
-}
-function fmtLong(s){
-  const d = parseYMD(s);
-  return d.toLocaleDateString("it-IT", { day: "numeric", month: "long", year: "numeric" });
-}
+const MAX_CESTINO = 200;  // id eliminati ricordati per la sync (tombstone)
 
 /* ===================== Stato ===================== */
-let data = loadLocal() || { items: [], updatedAt: null };
+let data = loadLocal() || { items: [], trash: [], updatedAt: null };
 let pantryId = "";
 try { pantryId = localStorage.getItem(PANTRY_KEY) || ""; } catch(e){}
 let view = "oggi";
 let tagFilter = "";
+let searchQ = "";
+let editId = null; // item in modifica nel modal (null = nuovo)
 
 function loadLocal(){
   try {
@@ -53,6 +28,7 @@ function loadLocal(){
     if (!raw) return null;
     const d = JSON.parse(raw);
     if (!d || !Array.isArray(d.items)) return null;
+    if (!Array.isArray(d.trash)) d.trash = [];
     return d;
   } catch(e){ return null; }
 }
@@ -75,6 +51,43 @@ function setSync(s){
   dot.className = "dot " + s;
   lab.textContent = s === "ok" ? "sync" : s === "saving" ? "…" : s === "error" ? "errore" : "off";
 }
+
+/* Merge per item invece di last-write-wins sull'intero documento:
+   unione per id; a parità di id vince il `mod` più recente. Gli id nel
+   cestino (di entrambi i lati) restano eliminati. Ritorna true se il
+   risultato differisce dal remoto e quindi va spinto su Pantry. */
+function mergeRemote(remote){
+  const remoteNewer = (Date.parse(remote.updatedAt) || 0) >= (Date.parse(data.updatedAt) || 0);
+  const piuRecente = (l, r) => {
+    if (l.mod || r.mod) return (l.mod || "") >= (r.mod || "") ? l : r;
+    // item creati prima del campo mod: vince chi ha più ripassi fatti
+    const fl = l.scadenze.filter(s => s.fatto).length;
+    const fr = r.scadenze.filter(s => s.fatto).length;
+    if (fl !== fr) return fl > fr ? l : r;
+    return remoteNewer ? r : l;
+  };
+  const cestino = new Set([...(remote.trash || []), ...(data.trash || [])]);
+  const locali = new Map(data.items.map(i => [i.id, i]));
+  const items = [];
+  (remote.items || []).forEach(r => {
+    items.push(locali.has(r.id) ? piuRecente(locali.get(r.id), r) : r);
+    locali.delete(r.id);
+  });
+  locali.forEach(l => items.push(l)); // item solo locali, in coda
+  const vivi = items.filter(i => !cestino.has(i.id));
+  const trash = [...cestino].slice(-MAX_CESTINO);
+  const invariato =
+    JSON.stringify(vivi)  === JSON.stringify(remote.items) &&
+    JSON.stringify(trash) === JSON.stringify(remote.trash || []);
+  data = {
+    items: vivi,
+    trash,
+    notified: remote.notified || data.notified || undefined,
+    updatedAt: invariato ? remote.updatedAt : new Date().toISOString(),
+  };
+  return !invariato;
+}
+
 async function pullRemote(){
   if (!pantryId) return;
   setSync("saving");
@@ -83,20 +96,17 @@ async function pullRemote(){
     if (r.ok) {
       const remote = await r.json();
       delete remote._metadata;
-      const remoteT = remote && remote.updatedAt ? Date.parse(remote.updatedAt) : 0;
-      const localT  = data.updatedAt ? Date.parse(data.updatedAt) : 0;
-      if (remote && Array.isArray(remote.items) && remoteT > localT) {
-        data = remote;
+      if (remote && Array.isArray(remote.items)) {
+        if (mergeRemote(remote)) await pushRemote();
         saveLocal();
-      } else if (localT > remoteT) {
+      } else {
         await pushRemote();
       }
-      setSync("ok");
     } else {
       // basket inesistente: primo avvio, spingiamo i dati locali
       await pushRemote();
-      setSync("ok");
     }
+    setSync("ok");
   } catch(e){ setSync("error"); }
   render();
 }
@@ -116,9 +126,18 @@ function scheduleSave(){
   setSync("saving");
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
+    saveTimer = null;
     try { await pushRemote(); setSync("ok"); }
     catch(e){ setSync("error"); }
   }, 900);
+}
+/* push immediato del salvataggio in coda (chiusura app / passaggio in background) */
+function flushSave(){
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (!pantryId) return;
+  pushRemote().then(() => setSync("ok")).catch(() => setSync("error"));
 }
 function touch(){
   data.updatedAt = new Date().toISOString();
@@ -126,10 +145,10 @@ function touch(){
 }
 
 /* ===================== Operazioni sugli item ===================== */
+function nuovoId(){ return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 function nuovoItem(titolo, tag, dataStudio){
-  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const scadenze = INTERVALLI.map(iv => ({ n: iv.n, data: iv.calc(dataStudio), fatto: false, dataFatto: null }));
-  data.items.push({ id, titolo, tag: tag || "", dataStudio, scadenze, stato: "attivo" });
+  data.items.push({ id: nuovoId(), titolo, tag: tag || "", dataStudio, scadenze, stato: "attivo", mod: new Date().toISOString() });
   touch();
 }
 function trovaItem(id){ return data.items.find(i => i.id === id); }
@@ -144,21 +163,48 @@ function toggleScadenza(itemId, n){
   if (!s) return;
   s.fatto = !s.fatto;
   s.dataFatto = s.fatto ? todayYMD() : null;
+  riprogramma(item);
   const era = item.stato;
   aggiornaStato(item);
+  item.mod = new Date().toISOString();
   touch();
   render();
   if (item.stato === "consolidato" && era !== "consolidato") {
     toast("🏆 «" + item.titolo + "» consolidato!");
   }
 }
-function eliminaItem(id){
-  const item = trovaItem(id);
+function rinviaScadenza(itemId, n){
+  const item = trovaItem(itemId);
   if (!item) return;
-  if (!confirm("Eliminare «" + item.titolo + "»?")) return;
-  data.items = data.items.filter(i => i.id !== id);
+  const s = item.scadenze.find(x => x.n === n);
+  if (!s || s.fatto) return;
+  const domani = addDays(todayYMD(), 1);
+  s.extra = (s.extra || 0) + Math.max(0, diffDays(domani, s.data));
+  riprogramma(item);
+  item.mod = new Date().toISOString();
   touch();
   render();
+  toast("⏭ «" + item.titolo + "» rimandato a domani");
+}
+function eliminaItem(id){
+  const idx = data.items.findIndex(i => i.id === id);
+  if (idx < 0) return;
+  const item = data.items[idx];
+  data.items.splice(idx, 1);
+  data.trash = [...(data.trash || []), id].slice(-MAX_CESTINO);
+  touch();
+  render();
+  toast('«' + item.titolo + '» eliminato', {
+    label: "Annulla",
+    ms: 6000,
+    onClick(){
+      item.id = nuovoId(); // l'id vecchio resta nel cestino come tombstone per la sync
+      item.mod = new Date().toISOString();
+      data.items.splice(Math.min(idx, data.items.length), 0, item);
+      touch();
+      render();
+    },
+  });
 }
 
 /* ===================== Derivati per le viste ===================== */
@@ -168,6 +214,11 @@ function tuttiITag(){
   const set = new Set();
   data.items.forEach(i => { if (i.tag) set.add(i.tag); });
   return [...set].sort((a, b) => a.localeCompare(b, "it"));
+}
+function matchSearch(i){
+  const q = searchQ.trim().toLowerCase();
+  if (!q) return true;
+  return i.titolo.toLowerCase().includes(q) || (i.tag || "").includes(q);
 }
 /* item attivi il cui prossimo ripasso è <= oggi */
 function scaduti(oggi){
@@ -238,6 +289,7 @@ function rigaRipasso({ item, s }, oggi, tipo){
     '<div class="row-main"><div class="row-title">' + esc(item.titolo) +
       (item.tag ? '<span class="tagchip">' + esc(item.tag) + '</span>' : "") +
     '</div><div class="row-sub">' + sub + '</div></div>' +
+    '<button class="mini-btn snooze" type="button" data-act="snooze" data-id="' + item.id + '" data-n="' + s.n + '" title="Rimanda a domani" aria-label="Rimanda a domani">⏭</button>' +
     '<span class="rbadge ' + tipo + '">R' + s.n + '/4</span>' +
   '</div>';
 }
@@ -307,11 +359,17 @@ function cardItem(item, oggi){
     '<div class="item-head"><div class="item-title">' + esc(item.titolo) +
       (item.tag ? '<span class="tagchip">' + esc(item.tag) + '</span>' : "") + '</div>' +
     '<div class="item-actions">' +
+      '<button class="mini-btn" type="button" data-act="edit" data-id="' + item.id + '" title="Modifica" aria-label="Modifica">✏️</button>' +
       '<button class="mini-btn" type="button" data-act="ics" data-id="' + item.id + '" title="Esporta .ics" aria-label="Esporta calendario">📅</button>' +
       '<button class="mini-btn" type="button" data-act="del" data-id="' + item.id + '" title="Elimina" aria-label="Elimina">🗑</button>' +
     '</div></div>' +
     '<div class="item-sub">studiato il ' + fmtLong(item.dataStudio) + '</div>' +
     '<div class="steps">' + steps + '</div></div>';
+}
+
+function searchBar(){
+  return '<div class="searchwrap"><input type="search" id="searchBox" placeholder="Cerca titolo o tag…" ' +
+    'value="' + esc(searchQ) + '" autocomplete="off" autocapitalize="off" spellcheck="false"></div>';
 }
 
 function chipsFiltro(){
@@ -325,15 +383,19 @@ function chipsFiltro(){
 }
 
 function renderTutti(oggi){
-  const list = attivi().filter(i => !tagFilter || i.tag === tagFilter);
+  const base = attivi();
+  const list = base.filter(i => (!tagFilter || i.tag === tagFilter) && matchSearch(i));
   list.sort((a, b) => {
     const sa = prossimaScadenza(a), sb = prossimaScadenza(b);
     return (sa ? sa.data : "9999").localeCompare(sb ? sb.data : "9999");
   });
-  let h = chipsFiltro();
+  let h = base.length ? searchBar() : "";
+  h += chipsFiltro();
   if (!list.length) {
-    h += '<div class="section"><div class="empty"><div class="big">📚</div><p><b>Nessun item attivo</b></p>' +
-      '<p>Aggiungi quello che studi con il tasto +</p></div></div>';
+    h += base.length
+      ? '<div class="section"><div class="empty"><div class="big">🔍</div><p><b>Nessun risultato</b></p></div></div>'
+      : '<div class="section"><div class="empty"><div class="big">📚</div><p><b>Nessun item attivo</b></p>' +
+        '<p>Aggiungi quello che studi con il tasto +</p></div></div>';
   } else {
     h += '<div class="section"><div class="sec-head"><span class="sec-emoji">📚</span>' +
       '<span class="sec-name">Item attivi</span><span class="sec-count">' + list.length + '</span></div>' +
@@ -344,12 +406,16 @@ function renderTutti(oggi){
 }
 
 function renderArchivio(){
-  const list = consolidati().filter(i => !tagFilter || i.tag === tagFilter);
+  const base = consolidati();
+  const list = base.filter(i => (!tagFilter || i.tag === tagFilter) && matchSearch(i));
   list.sort((a, b) => b.dataStudio.localeCompare(a.dataStudio));
-  let h = chipsFiltro();
+  let h = base.length ? searchBar() : "";
+  h += chipsFiltro();
   if (!list.length) {
-    h += '<div class="section"><div class="empty"><div class="big">🏆</div><p><b>Archivio vuoto</b></p>' +
-      '<p>Qui finiscono gli item dopo il 4° ripasso</p></div></div>';
+    h += base.length
+      ? '<div class="section"><div class="empty"><div class="big">🔍</div><p><b>Nessun risultato</b></p></div></div>'
+      : '<div class="section"><div class="empty"><div class="big">🏆</div><p><b>Archivio vuoto</b></p>' +
+        '<p>Qui finiscono gli item dopo il 4° ripasso</p></div></div>';
     return h;
   }
   h += '<div class="section fatti"><div class="sec-head"><span class="sec-emoji">🏆</span>' +
@@ -360,6 +426,7 @@ function renderArchivio(){
         '<div class="item-head"><div class="item-title">' + esc(item.titolo) +
           (item.tag ? '<span class="tagchip">' + esc(item.tag) + '</span>' : "") + '</div>' +
         '<div class="item-actions">' +
+          '<button class="mini-btn" type="button" data-act="edit" data-id="' + item.id + '" title="Modifica" aria-label="Modifica">✏️</button>' +
           '<button class="mini-btn" type="button" data-act="del" data-id="' + item.id + '" title="Elimina" aria-label="Elimina">🗑</button>' +
         '</div></div>' +
         '<div class="item-sub">studiato il ' + fmtLong(item.dataStudio) + ' · consolidato il ' + fmtLong(fine) + '</div>' +
@@ -396,6 +463,14 @@ function renderOpzioni(){
     '<li>Fine: le notifiche arrivano anche ad app chiusa</li></ol>' +
     '</div></div>';
 
+  h += '<div class="section"><div class="sec-head"><span class="sec-emoji">💾</span><span class="sec-name">Backup</span></div>' +
+    '<div class="opt-block">' +
+    '<p>Pantry e la memoria del browser non sono eterni: ogni tanto scarica una copia dei dati. L’import <b>unisce</b> il file con i dati presenti, non cancella nulla.</p>' +
+    '<button class="wide-btn" type="button" data-act="backup">💾 Scarica backup (JSON)</button>' +
+    '<button class="wide-btn" type="button" data-act="importa">📥 Importa backup</button>' +
+    '<input type="file" id="importFile" accept=".json,application/json" class="hidden">' +
+    '</div></div>';
+
   h += '<div class="section"><div class="sec-head"><span class="sec-emoji">📅</span><span class="sec-name">Calendario Apple (.ics)</span></div>' +
     '<div class="opt-block">' +
     '<p>In alternativa (o in aggiunta) puoi importare i ripassi come eventi con avviso nel Calendario. Consiglio: crea prima un calendario dedicato <b>“Ripassi”</b> così li tieni separati.</p>' +
@@ -406,14 +481,50 @@ function renderOpzioni(){
 
 /* ===================== Toast ===================== */
 let toastTimer = null;
-function toast(msg){
+function toast(msg, opts){
   document.querySelectorAll(".toast").forEach(t => t.remove());
   const el = document.createElement("div");
-  el.className = "toast";
-  el.textContent = msg;
+  el.className = "toast" + (opts && opts.onClick ? " with-action" : "");
+  const span = document.createElement("span");
+  span.textContent = msg;
+  el.appendChild(span);
+  if (opts && opts.onClick) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "toast-btn";
+    b.textContent = opts.label || "Annulla";
+    b.addEventListener("click", () => { el.remove(); opts.onClick(); });
+    el.appendChild(b);
+  }
   document.body.appendChild(el);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.remove(), 2600);
+  toastTimer = setTimeout(() => el.remove(), (opts && opts.ms) || 2600);
+}
+
+/* ===================== Backup JSON ===================== */
+function scaricaFile(contenuto, nomeFile, mime){
+  const blob = new Blob([contenuto], { type: mime });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = nomeFile;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+function scaricaBackup(){
+  scaricaFile(JSON.stringify(data, null, 2), "ripassi-backup-" + todayYMD() + ".json", "application/json");
+  toast("💾 Backup scaricato (" + data.items.length + " item)");
+}
+function importaBackup(file){
+  file.text().then(txt => {
+    const imp = JSON.parse(txt);
+    if (!imp || !Array.isArray(imp.items)) throw new Error("formato non valido");
+    imp.notified = data.notified; // il marcatore notifiche resta quello corrente
+    mergeRemote(imp);
+    touch();
+    render();
+    toast("📥 Import completato: ora " + data.items.length + " item");
+  }).catch(() => toast("⚠️ File di backup non valido"));
 }
 
 /* ===================== Export .ics ===================== */
@@ -465,21 +576,18 @@ function icsForItems(items){
 function scaricaIcs(items, nomeFile){
   const { text, count } = icsForItems(items);
   if (!count) { toast("Nessuna scadenza futura da esportare"); return; }
-  const blob = new Blob([text], { type: "text/calendar;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = nomeFile;
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  scaricaFile(text, nomeFile, "text/calendar;charset=utf-8");
   toast("📅 " + count + (count === 1 ? " evento esportato" : " eventi esportati"));
 }
 
-/* ===================== Modal nuovo item ===================== */
-function apriModal(){
-  document.getElementById("fTitolo").value = "";
-  document.getElementById("fTag").value = "";
-  document.getElementById("fData").value = todayYMD();
+/* ===================== Modal nuovo/modifica item ===================== */
+function apriModal(item){
+  editId = item ? item.id : null;
+  document.getElementById("modalTitle").textContent = item ? "Modifica item" : "Nuovo item studiato";
+  document.getElementById("btnSave").textContent = item ? "Salva" : "Aggiungi";
+  document.getElementById("fTitolo").value = item ? item.titolo : "";
+  document.getElementById("fTag").value = item ? item.tag : "";
+  document.getElementById("fData").value = item ? item.dataStudio : todayYMD();
   const dl = document.getElementById("tagList");
   dl.innerHTML = tuttiITag().map(t => '<option value="' + esc(t) + '">').join("");
   aggiornaPreview();
@@ -487,6 +595,7 @@ function apriModal(){
   setTimeout(() => document.getElementById("fTitolo").focus(), 60);
 }
 function chiudiModal(){
+  editId = null;
   document.getElementById("modalOverlay").classList.add("hidden");
 }
 function aggiornaPreview(){
@@ -495,15 +604,28 @@ function aggiornaPreview(){
     "Ripassi in programma:<br>" +
     INTERVALLI.map(iv => "<b>R" + iv.n + "</b> " + fmtHuman(iv.calc(d)) + " <small>(" + iv.label + ")</small>").join(" · ");
 }
-function salvaNuovo(){
+function salvaModal(){
   const titolo = document.getElementById("fTitolo").value.trim();
   if (!titolo) { document.getElementById("fTitolo").focus(); return; }
   const tag = document.getElementById("fTag").value.trim().toLowerCase();
   const dataStudio = document.getElementById("fData").value || todayYMD();
-  nuovoItem(titolo, tag, dataStudio);
+  if (editId) {
+    const item = trovaItem(editId);
+    if (item) {
+      item.titolo = titolo;
+      item.tag = tag;
+      item.dataStudio = dataStudio;
+      riprogramma(item);
+      item.mod = new Date().toISOString();
+      touch();
+      toast("✏️ Salvato");
+    }
+  } else {
+    nuovoItem(titolo, tag, dataStudio);
+    toast("Aggiunto — primo ripasso " + fmtHuman(addDays(dataStudio, 1)));
+  }
   chiudiModal();
   render();
-  toast("Aggiunto — primo ripasso " + fmtHuman(addDays(dataStudio, 1)));
 }
 
 /* ===================== Eventi ===================== */
@@ -513,9 +635,13 @@ document.addEventListener("click", e => {
   if (t.dataset.view) { view = t.dataset.view; render(); return; }
   const act = t.dataset.act;
   if (act === "toggle")      toggleScadenza(t.dataset.id, Number(t.dataset.n));
+  else if (act === "snooze") rinviaScadenza(t.dataset.id, Number(t.dataset.n));
   else if (act === "del")    eliminaItem(t.dataset.id);
+  else if (act === "edit")   { const i = trovaItem(t.dataset.id); if (i) apriModal(i); }
   else if (act === "ics")    { const i = trovaItem(t.dataset.id); if (i) scaricaIcs([i], "ripasso-" + i.titolo.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 30) + ".ics"); }
   else if (act === "icsAll") scaricaIcs(attivi(), "ripassi.ics");
+  else if (act === "backup") scaricaBackup();
+  else if (act === "importa") document.getElementById("importFile").click();
   else if (act === "filter") { tagFilter = t.dataset.tag; render(); }
   else if (act === "pantrySave") {
     const v = document.getElementById("pantryInput").value.trim();
@@ -533,21 +659,40 @@ document.addEventListener("click", e => {
     toast("Sync disattivata (i dati restano sul dispositivo)");
   }
 });
-document.getElementById("fabAdd").addEventListener("click", apriModal);
+document.addEventListener("input", e => {
+  if (e.target.id !== "searchBox") return;
+  searchQ = e.target.value;
+  const pos = e.target.selectionStart;
+  render(); // ricrea anche il campo: ripristina focus e cursore
+  const box = document.getElementById("searchBox");
+  if (box) { box.focus(); try { box.setSelectionRange(pos, pos); } catch(err){} }
+});
+document.addEventListener("change", e => {
+  if (e.target.id === "importFile" && e.target.files && e.target.files[0]) {
+    importaBackup(e.target.files[0]);
+    e.target.value = "";
+  }
+});
+document.getElementById("fabAdd").addEventListener("click", () => apriModal());
 document.getElementById("btnCancel").addEventListener("click", chiudiModal);
-document.getElementById("btnSave").addEventListener("click", salvaNuovo);
+document.getElementById("btnSave").addEventListener("click", salvaModal);
 document.getElementById("fData").addEventListener("change", aggiornaPreview);
 document.getElementById("modalOverlay").addEventListener("click", e => {
   if (e.target === document.getElementById("modalOverlay")) chiudiModal();
 });
-document.getElementById("fTitolo").addEventListener("keydown", e => { if (e.key === "Enter") salvaNuovo(); });
+document.getElementById("fTitolo").addEventListener("keydown", e => { if (e.key === "Enter") salvaModal(); });
 document.getElementById("syncPill").addEventListener("click", () => { view = "opzioni"; render(); });
 
 /* ===================== Avvio ===================== */
 render();
 setSync(syncState);
 if (pantryId) pullRemote();
-/* ricarica i dati quando l'app torna in primo piano (es. da Home iPhone) */
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+/* ricarica quando l'app torna in primo piano; spinge i salvataggi in coda quando va in background */
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && pantryId) pullRemote();
+  if (document.visibilityState === "hidden") flushSave();
+  else if (pantryId) pullRemote();
 });
+window.addEventListener("pagehide", flushSave);
